@@ -1,0 +1,486 @@
+name: TRIK PythonQt CI
+
+on:
+  push:
+    branches: [ 'trikset', 'master' ]
+  pull_request:
+    branches: [ '**' ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux-ubuntu:
+    strategy:
+      fail-fast: false
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    steps:
+    - name: Install Qt and dependencies
+      run: |
+        apt-get update
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --force-yes \
+        build-essential \
+        python3 \
+        python3-dev \
+        libpython3-dev \
+        qtbase5-dev \
+        qtbase5-private-dev \
+        qt5-qmake \
+        qtbase5-dev-tools \
+        qttools5-dev \
+        qtdeclarative5-dev \
+        libqt5svg5* \
+        libqt5xmlpatterns5* \
+        libqt5multimedia5* \
+        libqt5multimediawidgets5* \
+        libqt5qml5* \
+        libqt5quickwidgets5* \
+        qtmultimedia5-dev
+        apt-get clean
+
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Ccache
+      uses: hendrikmuhs/ccache-action@v1.2.14
+      with:
+         key: ${{ runner.os }}-ubuntu-22.04
+
+    - name: Build generator
+      run: |
+        cd generator
+        qmake -r generator.pro CONFIG+=ccache CONFIG+=release CONFIG+=force_debug_info
+        make -j $(nproc)
+
+    - name: Generate wrappers
+      run: |
+        mkdir -p /usr/include/qt5
+        ln -sf /usr/include/x86_64-linux-gnu/qt5 /usr/include/qt5/include
+        export QTDIR=/usr/include/qt5
+        cd generator
+        ./pythonqt_generator
+
+    - name: Build PythonQt
+      run: |
+        export QT_SELECT=qt5
+        qmake -r PythonQt.pro CONFIG+=ccache CONFIG+=release CONFIG+=force_debug_info \
+          PYTHON_VERSION=$(python3 --version | cut -d " " -f 2 | cut -d "." -f1,2) \
+          PYTHON_DIR=$(which python3 | xargs dirname | xargs dirname)
+        make -j $(nproc)
+        PYTHONDEVMODE=1 PYTHONASYNCIODEBUG=1 PYTHONWARNINGS=error PYTHONMALLOC=malloc_debug \
+          make check TESTARGS="-platform offscreen"
+
+    - name: Memory tests
+      run: |
+        QT_VERSION_FULL=$(qmake -query QT_VERSION)
+        if [[ "$QT_VERSION_FULL" == 5.12* ]]; then
+          echo "leak:QPlatformIntegrationFactory::create" >> $PWD/lsan.supp
+          export LSAN_OPTIONS="suppressions=$PWD/lsan.supp"
+        fi
+        PYTHONDEVMODE=1 PYTHONASYNCIODEBUG=1 PYTHONWARNINGS=error PYTHONMALLOC=malloc_debug \
+        PYTHONQT_RUN_ONLY_MEMORY_TESTS=1 \
+          make check TESTARGS="-platform minimal"
+
+  win-mingw-32:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    strategy:
+      fail-fast: false
+    steps:
+    - name: Configure git
+      shell: bash
+      run: |
+          git config --global core.symlinks true
+          git config --global core.autocrlf true
+
+    - uses: actions/checkout@v4
+
+    - name: Setup MSYS2
+      uses: msys2/setup-msys2@v2
+      with:
+        release: true
+        update: false
+        msystem: MINGW32
+        path-type: inherit
+        install: >-
+          base
+          rsync
+          git
+
+    - name: Purge MinGW conflicting packages
+      run: 'pacman --remove --noconfirm --cascade --recursive --unneeded gcc python3 || :'
+      shell: msys2 {0}
+
+    - name: Install Qt 5.15
+      uses: jurplel/install-qt-action@v4.5.0
+      with:
+        version: '5.15'
+        arch: win32_mingw81
+        modules: 'qtscript'
+        archives: 'qtbase qtsvg qtserialport qtmultimedia qtwinextras qtimageformats i686 qttools qtdeclarative qtquickcontrols2'
+        tools: 'tools_mingw,qt.tools.win32_mingw810'
+        extra: '--external 7z'
+        cache: true
+
+    - name: Set up Python 3.12 x86
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+        architecture: 'x86'
+
+    - name: Update PATH
+      shell: msys2 {0}
+      run: |
+           set -xue
+           cygpath -w /usr/bin >> $GITHUB_PATH
+           cygpath -w /mingw32/bin >> $GITHUB_PATH
+           cygpath -w "${IQTA_TOOLS}/mingw810_32/bin" >> $GITHUB_PATH
+           cygpath -w "${pythonLocation}/bin" >> $GITHUB_PATH
+           cygpath -w "${QT_ROOT_DIR}/bin" >> $GITHUB_PATH
+
+    - name: Check available tools
+      shell: msys2 {0}
+      run: |
+           set -xueo pipefail
+           uname -a
+           which python3 && python3 --version
+           which g++ && g++ --version
+           ls "$IQTA_TOOLS/" "$QT_ROOT_DIR/"
+           which qmake && qmake --version
+
+    - name: Build PythonQt
+      shell: msys2 {0}
+      run: |
+        qmake PythonQt.pro -spec win32-g++ CONFIG+=release CONFIG-=debug_and_release CONFIG-=debug_and_release_target \
+          PYTHON_PATH="${pythonLocation}" \
+          PYTHON_VERSION=$(python3 --version | grep -o '3\.[^.]\+')
+        mingw32-make -j $(nproc) all
+
+    - name: Run tests
+      shell: msys2 {0}
+      continue-on-error: true
+      id: tests
+      run: |
+        export TRIK_PYTHONPATH=$(cygpath -w "$pythonLocation/Lib")
+        export PYTHONDEVMODE=1
+        mingw32-make check -k
+
+    - name: Check errors
+      if: ${{ steps.tests.outcome == 'failure' }}
+      run: |
+          echo Tests failed
+          exit 1
+
+  win-mingw-64:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    strategy:
+      fail-fast: false
+    steps:
+    - name: Configure git
+      shell: bash
+      run: |
+          git config --global core.symlinks true
+          git config --global core.autocrlf true
+
+    - uses: actions/checkout@v4
+
+    - name: Setup MSYS2
+      uses: msys2/setup-msys2@v2
+      with:
+        release: true
+        update: false
+        msystem: MINGW64
+        path-type: inherit
+        install: >-
+          base
+          rsync
+          git
+
+    - name: Install Qt 5.15
+      uses: jurplel/install-qt-action@v4.5.0
+      with:
+        version: '5.15'
+        arch: win64_mingw81
+        modules: 'qtscript'
+        archives: 'qtbase qtsvg qtserialport qtmultimedia qtwinextras qtimageformats qttools qtdeclarative qtquickcontrols2'
+        tools: 'tools_mingw,qt.tools.win64_mingw810'
+        extra: '--external 7z'
+        cache: true
+
+    - name: Set up Python 3.12 x64
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+        architecture: 'x64'
+
+    - name: Update PATH
+      shell: msys2 {0}
+      run: |
+           set -xue
+           cygpath -w /usr/bin >> $GITHUB_PATH
+           cygpath -w /mingw64/bin >> $GITHUB_PATH
+           cygpath -w "${IQTA_TOOLS}/mingw810_64/bin" >> $GITHUB_PATH
+           cygpath -w "${pythonLocation}/bin" >> $GITHUB_PATH
+           cygpath -w "${QT_ROOT_DIR}/bin" >> $GITHUB_PATH
+
+    - name: Check available tools
+      shell: msys2 {0}
+      run: |
+           set -xueo pipefail
+           uname -a
+           which python3 && python3 --version
+           which g++ && g++ --version
+           ls "$IQTA_TOOLS/" "$QT_ROOT_DIR/"
+           which qmake && qmake --version
+
+    - name: Build PythonQt
+      shell: msys2 {0}
+      run: |
+        qmake PythonQt.pro -spec win32-g++ CONFIG+=release CONFIG-=debug_and_release CONFIG-=debug_and_release_target \
+          PYTHON_PATH="${pythonLocation}" \
+          PYTHON_VERSION=$(python3 --version | grep -o '3\.[^.]\+')
+        mingw32-make -j $(nproc) all
+
+    - name: Run tests
+      shell: msys2 {0}
+      continue-on-error: true
+      id: tests
+      run: |
+        export TRIK_PYTHONPATH=$(cygpath -w "$pythonLocation/Lib")
+        export PYTHONDEVMODE=1
+        mingw32-make check -k
+
+    - name: Check errors
+      if: ${{ steps.tests.outcome == 'failure' }}
+      run: |
+          echo Tests failed
+          exit 1
+
+  cross-compile-trik-sdk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash -l {0}
+    env:
+      SDK_LATEST_URL: https://dl.trikset.com/distro/latest-full
+      SDK_TESTING_URL: https://dl.trikset.com/distro/testing
+      TRIK_SDK_FILENAME: trik-sdk-x86_64-arm926ejse-toolchain-trik-nodistro.0.sh
+    steps:
+    - name: Restore TRIK toolchain
+      uses: actions/cache/restore@v4
+      with:
+        path: /opt/trik-sdk
+        key: trik_sdk
+
+    - name: Choose SDK source
+      run: |
+          if curl -s -o /dev/null -w '%{http_code}' --head "${SDK_TESTING_URL}/${TRIK_SDK_FILENAME}" | grep -q '^2'; then
+              echo "SDK_DOWNLOAD_URL=${SDK_TESTING_URL}" >> $GITHUB_ENV
+          else
+              echo "SDK_DOWNLOAD_URL=${SDK_LATEST_URL}" >> $GITHUB_ENV
+          fi
+
+    - name: Check if TRIK toolchain is up-to-date
+      id: trik-toolchain-check
+      run: |
+          curl -O ${SDK_DOWNLOAD_URL}/${TRIK_SDK_FILENAME}.sha256
+          diff -qN ${TRIK_SDK_FILENAME}.sha256 \
+                   /opt/trik-sdk/${TRIK_SDK_FILENAME}.sha256 \
+                   && echo "install=false" >> $GITHUB_OUTPUT \
+                   || echo "install=true" >> $GITHUB_OUTPUT
+
+    - name: Install TRIK toolchain
+      if: steps.trik-toolchain-check.outputs.install == 'true'
+      run: |
+          rm -rf /opt/trik-sdk
+          curl -O ${SDK_DOWNLOAD_URL}/${TRIK_SDK_FILENAME}
+          chmod +x ./${TRIK_SDK_FILENAME}
+          ./${TRIK_SDK_FILENAME} -y
+          mv "${TRIK_SDK_FILENAME}.sha256" /opt/trik-sdk
+
+    - name: Save TRIK toolchain
+      if: steps.trik-toolchain-check.outputs.install == 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: /opt/trik-sdk
+        key: trik_sdk
+
+    - name: Install QEMU with binfmt
+      run: |
+          sudo apt update
+          sudo apt install -y qemu-user-binfmt
+
+    - name: Configure git
+      run: |
+          git config --global core.symlinks true
+          git config --global core.autocrlf false
+          echo "LC_ALL=en_US.utf8" >> $GITHUB_ENV
+
+    - name: Checkout
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 1
+
+    - name: Use ccache
+      uses: hendrikmuhs/ccache-action@v1.2
+      with:
+        key: ${{ github.ref_name }}-trik-sdk
+
+    - name: Detect SDK Qt and Python versions
+      run: |
+           . /opt/trik-sdk/environment-setup-arm926ejse-oe-linux-gnueabi
+           QT_VERSION=$(qmake -query QT_VERSION)
+           echo "QT_VERSION=$QT_VERSION" >> $GITHUB_ENV
+           echo "TARGET_PYTHON_VERSION_MINOR=$(python3 --version | sed 's#^.*3\.\([^.]\+\).*$#\1#g')" >> $GITHUB_ENV
+           echo "SDK qmake: $(which qmake) Qt $QT_VERSION"
+           echo "SDK python: $(which python3) $(python3 --version)"
+
+    - name: Build PythonQt for ARM target
+      timeout-minutes: 10
+      run: |
+          . /opt/trik-sdk/environment-setup-arm926ejse-oe-linux-gnueabi
+          mkdir -p build
+          cd build
+          qmake \
+          CONFIG+=release CONFIG+=force_debug_info CONFIG+=precompile_header \
+          PKGCONFIG+=python-3.${TARGET_PYTHON_VERSION_MINOR}-embed \
+          PYTHON_VERSION=3.${TARGET_PYTHON_VERSION_MINOR} \
+          PYTHONQTALL_CONFIG='PythonQtCore PythonQtGui' \
+          PYTHONQT_GENERATED_PATH="${{ github.workspace }}/generated_cpp_${QT_VERSION}_triksdk" \
+          "${{ github.workspace }}/PythonQt.pro"
+          make -j $(nproc) all
+
+    - name: QEMU tests
+      timeout-minutes: 10
+      run: |
+          . /opt/trik-sdk/environment-setup-arm926ejse-oe-linux-gnueabi
+          cd build
+          export QEMU_LD_PREFIX="${OECORE_TARGET_SYSROOT}"
+          TARGET_PYTHONPATH=.:/usr/lib/lib-dynload:${QEMU_LD_PREFIX}/usr/lib/python3.${TARGET_PYTHON_VERSION_MINOR}:${QEMU_LD_PREFIX}/usr/lib/python3${TARGET_PYTHON_VERSION_MINOR}.zip
+          export QEMU_SET_ENV=LD_LIBRARY_PATH=${PWD}/lib,PYTHONDEVMODE=1,PYTHONPATH=${TARGET_PYTHONPATH},TRIK_PYTHONPATH=${TARGET_PYTHONPATH}
+          make -k check TESTARGS="-platform minimal"
+
+  qt6-ubuntu:
+    strategy:
+      fail-fast: false
+    runs-on: ubuntu-latest
+    steps:
+    - name: Install Qt 6.7
+      uses: jurplel/install-qt-action@v4.5.0
+      with:
+        version: '6.7.0'
+        host: 'linux'
+        target: 'desktop'
+        arch: 'linux_gcc_64'
+        cache: true
+        modules: 'qt5compat'
+        archives: 'icu qtbase qtmultimedia qtsvg qttools qtdeclarative qtquickcontrols2'
+
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Ccache
+      uses: hendrikmuhs/ccache-action@v1.2.14
+      with:
+         key: ${{ runner.os }}-qt6-ubuntu
+
+    - name: Setup Python for build
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y python3-dev libpython3-dev
+        PYTHON_PC=$(pkg-config --list-all 2>/dev/null | grep -o 'python[0-9.]*-embed' | head -1)
+        echo "PYTHON_PKGCONFIG=${PYTHON_PC:-python3-embed}" >> $GITHUB_ENV
+
+    - name: Build generator
+      run: |
+        cd generator
+        qmake -r generator.pro CONFIG+=ccache CONFIG+=release QMAKE_LFLAGS+=-Wl,--allow-multiple-definition
+        make -j $(nproc)
+
+    - name: Generate wrappers
+      run: |
+        cd generator
+        ./pythonqt_generator
+
+    - name: Build PythonQt
+      run: |
+        qmake -r PythonQt.pro CONFIG+=release \
+          QMAKE_CXXFLAGS+=-Wno-implicit-function-declaration \
+          QMAKE_LFLAGS+=-Wl,--allow-multiple-definition \
+          PKGCONFIG+=$PYTHON_PKGCONFIG
+        make -j $(nproc)
+        make check TESTARGS="-platform offscreen"
+
+  macos:
+    strategy:
+      fail-fast: false
+    runs-on: macos-latest
+    steps:
+    - name: Install Qt 6.9
+      uses: jurplel/install-qt-action@v4.5.0
+      with:
+        version: '6.9'
+        host: 'mac'
+        target: 'desktop'
+        arch: 'clang_64'
+        cache: true
+        modules: 'qt5compat'
+        archives: 'qtmultimedia qtmacextras qtbase qttools'
+
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Setup Python for build
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: Detect versions
+      id: versions
+      run: |
+        PYTHON_VERSION_FULL=$(python3 --version 2>&1 | cut -f 2 -d ' ')
+        PYTHON_VERSION_SHORT=$(cut -f 1,2 -d . <<< $PYTHON_VERSION_FULL)
+        echo "PYTHON_VERSION_SHORT=$PYTHON_VERSION_SHORT" >> $GITHUB_OUTPUT
+        NPROC=$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+        echo "NPROC=$NPROC" >> $GITHUB_ENV
+
+    - name: Build generator
+      run: |
+        cd generator
+        qmake -r generator.pro CONFIG+=release QMAKE_CXXFLAGS+=-Wno-implicit-function-declaration
+        make -j $NPROC
+
+    - name: Generate wrappers
+      run: |
+        cd generator
+        QTDIR=-UNDEFINED- ./pythonqt_generator --qt-version=$($QT_ROOT_DIR/bin/qmake -query QT_VERSION) --include-paths=$QT_ROOT_DIR/lib
+
+    - name: Build PythonQt
+      run: |
+        PYTHON_VERSION_MAJOR=$(cut -d . -f1 <<< ${{ steps.versions.outputs.PYTHON_VERSION_SHORT }})
+        for i in "python${{ steps.versions.outputs.PYTHON_VERSION_SHORT }}-embed" "python${{ steps.versions.outputs.PYTHON_VERSION_SHORT }}" \
+                 "python${PYTHON_VERSION_MAJOR}-embed" "python${PYTHON_VERSION_MAJOR}"
+        do if pkg-config --exists "$i"; then PYTHON_PKGCONFIG_NAME="$i"; break; fi; done
+        qmake CONFIG+=release QMAKE_CXXFLAGS+=-Wno-implicit-function-declaration \
+          PYTHON_VERSION=${{ steps.versions.outputs.PYTHON_VERSION_SHORT }} \
+          PYTHON_DIR="$pythonLocation" \
+          PKGCONFIG+=$PYTHON_PKGCONFIG_NAME \
+          -r PythonQt.pro
+        make -j $NPROC
+        PYTHONDEVMODE=1 PYTHONASYNCIODEBUG=1 PYTHONWARNINGS=error PYTHONMALLOC=malloc_debug \
+          make check TESTARGS="-platform offscreen"
